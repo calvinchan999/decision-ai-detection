@@ -11,9 +11,8 @@ from urllib.error import HTTPError, URLError
 
 from PIL import Image
 
-import ai_analyzer
-import llama_cpp_decision
-import stream_camera
+from camera_watcher import ai_analyzer, stream_camera
+from camera_watcher.providers import llama_cpp_decision
 
 
 URL = "http://example.test:8080/v1/systemone"

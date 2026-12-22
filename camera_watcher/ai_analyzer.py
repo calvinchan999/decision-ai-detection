@@ -201,15 +201,15 @@ class FrameAnalyzer(Protocol):
 def create_analyzer() -> FrameAnalyzer:
     provider = os.environ.get("AI_PROVIDER", "cloudflare").strip().lower()
     if provider in ("cloudflare", "clef"):
-        from cloudflare_clef import CloudflareClefAnalyzer
+        from .providers.cloudflare_clef import CloudflareClefAnalyzer
 
         return CloudflareClefAnalyzer()
     if provider == "openrouter":
-        from openrouter_decision import OpenRouterDecisionAnalyzer
+        from .providers.openrouter_decision import OpenRouterDecisionAnalyzer
 
         return OpenRouterDecisionAnalyzer()
     if provider == "llama_cpp":
-        from llama_cpp_decision import LlamaCppDecisionAnalyzer
+        from .providers.llama_cpp_decision import LlamaCppDecisionAnalyzer
 
         return LlamaCppDecisionAnalyzer()
 

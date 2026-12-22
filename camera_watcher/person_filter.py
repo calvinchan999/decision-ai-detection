@@ -3,6 +3,8 @@ import os
 from io import BytesIO
 from pathlib import Path
 
+from . import PROJECT_ROOT
+
 
 class PersonFilterError(Exception):
     pass
@@ -16,7 +18,7 @@ class PersonFilter:
 
         model_path = Path(model_name).expanduser()
         if not model_path.is_absolute():
-            model_path = Path(__file__).parent / model_path
+            model_path = PROJECT_ROOT / model_path
 
         try:
             self.confidence = float(
@@ -45,7 +47,7 @@ class PersonFilter:
         self.device = os.environ.get("YOLO_DEVICE", "cpu").strip() or "cpu"
         config_dir = Path(
             os.environ.get(
-                "YOLO_CONFIG_DIR", str(Path(__file__).parent / ".ultralytics")
+                "YOLO_CONFIG_DIR", str(PROJECT_ROOT / ".ultralytics")
             )
         ).expanduser()
         try:

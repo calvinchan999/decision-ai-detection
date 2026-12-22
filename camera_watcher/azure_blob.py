@@ -1,12 +1,17 @@
 import os
 from pathlib import Path
+from typing import Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import Request, urlopen
 
 
 class AzureUploadError(Exception):
-    pass
+    def __init__(
+        self, message: str, uploaded_urls: Optional[dict[str, str]] = None
+    ) -> None:
+        super().__init__(message)
+        self.uploaded_urls = uploaded_urls
 
 
 # Blob folder used for each detection category. The faucet detector was
@@ -50,7 +55,7 @@ class AzureBlobUploader:
         self.container_url = container_url.rstrip("/")
         self.sas_token = sas_token
 
-    def upload(self, image_path: Path, category: str) -> None:
+    def upload(self, image_path: Path, category: str) -> str:
         if category not in CATEGORY_PREFIXES:
             raise AzureUploadError(f"Unknown detection category: {category}")
         try:
@@ -60,10 +65,10 @@ class AzureBlobUploader:
 
         blob_url = (
             f"{self.container_url}/{CATEGORY_PREFIXES[category]}/"
-            f"{quote(image_path.name, safe='')}?{self.sas_token}"
+            f"{quote(image_path.name, safe='')}"
         )
         request = Request(
-            blob_url,
+            f"{blob_url}?{self.sas_token}",
             data=image,
             headers={
                 "Content-Type": "image/jpeg",
@@ -87,14 +92,16 @@ class AzureBlobUploader:
             raise AzureUploadError(
                 f"Azure Blob upload connection failed: {reason}"
             ) from None
+        return blob_url
 
-    def upload_then_delete(self, image_path: Path, categories: list[str]) -> None:
+    def upload_then_delete(self, image_path: Path, categories: list[str]) -> dict[str, str]:
         if not categories:
             raise AzureUploadError("At least one detection category is required.")
         errors = []
+        uploaded_urls = {}
         for category in categories:
             try:
-                self.upload(image_path, category)
+                uploaded_urls[category] = self.upload(image_path, category)
             except AzureUploadError as error:
                 errors.append(f"{category}: {error}")
         if errors:
@@ -104,5 +111,6 @@ class AzureBlobUploader:
         except OSError as error:
             raise AzureUploadError(
                 f"Azure upload succeeded, but the local image could not be deleted: "
-                f"{error}"
+                f"{error}", uploaded_urls
             ) from None
+        return uploaded_urls

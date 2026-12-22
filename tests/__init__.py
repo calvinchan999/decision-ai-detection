@@ -1,0 +1,1 @@
+"""Camera watcher tests."""

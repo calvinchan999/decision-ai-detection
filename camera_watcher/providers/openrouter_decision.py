@@ -4,7 +4,7 @@ import os
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from ai_analyzer import AnalyzerError, DetectionScores, build_questions, parse_scores
+from ..ai_analyzer import AnalyzerError, DetectionScores, build_questions, parse_scores
 
 
 class OpenRouterDecisionAnalyzer:

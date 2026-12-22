@@ -25,12 +25,21 @@ probabilities are rejected rather than being treated as certain.
 Drinking images go to `drinking/`, faucet images to `faucet/`,
 and microwave images to `microwave/` inside the configured Azure
 container. The folder for each
-category is mapped in `CATEGORY_PREFIXES` in `azure_blob.py`; the faucet
+category is mapped in `CATEGORY_PREFIXES` in [`camera_watcher/azure_blob.py`](./camera_watcher/azure_blob.py); the faucet
 detector was earlier called `boilwater`, so set that value there if the container
 folder has to stay continuous with the older data set.
 If multiple categories are positive, the same JPEG goes to each path. The local image is deleted only
 after all required uploads succeed; otherwise it remains in `captures` and
 the error is logged. Failed uploads are not retried automatically.
+
+After all category uploads succeed, the app sends one FMS alarm per positive
+category. Each `content` describes a single likely activity and includes the
+unsigned Azure blob URL for that category (the receiving system needs separate
+access to the blobs).
+`eventType` is always `CCTV`. The alarm timestamp is
+the UTC detection time. A failed alarm is
+logged and is not retried; it does not prevent local image deletion. No alarm
+is sent if any category upload fails.
 
 Because frames are sampled continuously, one event can produce several positive
 frames. In choice mode, two consecutive identical choice labels (including
@@ -50,9 +59,9 @@ does not track identities or detect activity changes while a person stays in vie
 does not reduce the number of AI requests.
 
 The camera loop uses the provider-neutral `FrameAnalyzer` interface in
-`ai_analyzer.py`. Select `cloudflare`, `openrouter`, or `llama_cpp` with
-`AI_PROVIDER`; the provider-specific requests live in `cloudflare_clef.py`,
-`openrouter_decision.py`, and `llama_cpp_decision.py`. Capture, timing,
+[`camera_watcher/ai_analyzer.py`](./camera_watcher/ai_analyzer.py). Select
+`cloudflare`, `openrouter`, or `llama_cpp` with `AI_PROVIDER`; the adapters live
+in [`camera_watcher/providers/`](./camera_watcher/providers/). Capture, timing,
 filtering, and image-saving behavior is the same for all providers.
 
 Before calling a provider, the app creates a JPEG for AI analysis with a
@@ -73,7 +82,7 @@ exceed provider image size limits.
 ## Configure and run
 
 Copy `.env.sample` to `.env` and replace the placeholders. The runner loads it
-from the same directory as the script. Values set in the process environment take precedence over
+from the project root. Values set in the process environment take precedence over
 `.env`. Keep `.env` private; it is excluded from Git.
 
 - `CAMERA_RTSP_URL`: full camera RTSP URL
@@ -110,9 +119,13 @@ from the same directory as the script. Values set in the process environment tak
   `https://account.blob.core.windows.net/tmp-image`
 - `AZURE_BLOB_SAS_TOKEN`: SAS query string with create or write permission;
   keep it private and omit the leading `?`
+- `ALARM_URL`: required HTTPS URL for the FMS alarm endpoint; redirects are rejected
+- `ALARM_API_KEY`: required API key for the FMS alarm endpoint; keep it private
+- `ALARM_IOT_CODE`: device identifier for alarms; defaults to `12F_PANTRY`
 - `YOLO_PERSON_CONFIDENCE`: person-detection threshold; defaults to `0.25`
 - `YOLO_IMAGE_SIZE`: YOLO inference size, a multiple of 32; defaults to `960`
-- `YOLO_MODEL`: model path; defaults to `yolo26n.pt`
+- `YOLO_MODEL`: model path; defaults to `yolo26n.pt`. Relative paths are
+  resolved from the project root
 - `YOLO_DEVICE`: inference device; defaults to `cpu`
 - `CAPTURE_FPS`: frames pulled from FFmpeg per second; defaults to `2`. The
   latest available frame goes through YOLO even during AI request cooldowns
@@ -126,20 +139,22 @@ from the same directory as the script. Values set in the process environment tak
   further uploads for that same category are suppressed for this many seconds;
   defaults to `0`, which uploads every positive frame. Categories are tracked
   independently, so a cooldown on `drinking` does not block the other categories
-- `CAPTURE_DIR` (optional): output directory; defaults to `captures` beside the
-  script
+- `CAPTURE_DIR` (optional): output directory; defaults to `captures` at the
+  project root. Relative paths are resolved from the project root
 - `FFMPEG_PATH` (optional): FFmpeg executable path if it is not on `PATH`
 
-Run from PowerShell:
+Run from the project root in PowerShell:
 
 ```powershell
 python -m pip install -r requirements.txt
-python .\stream_camera.py
+python -m camera_watcher.stream_camera
 ```
 
 The first run downloads YOLO26n weights if they are not already cached.
 Docker Compose keeps the weights in a named volume. Ultralytics is licensed
 under AGPL-3.0; review its terms for your deployment.
+
+Run the unit tests from the project root with `python -m unittest`.
 
 ### Self-hosted d1-3B
 

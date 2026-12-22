@@ -8,16 +8,18 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 from typing import Optional
 
 from PIL import Image
 
-from ai_analyzer import AnalyzerError, DetectionScores, FrameAnalyzer, create_analyzer
-from azure_blob import AzureBlobUploader, AzureUploadError
-from person_filter import PersonFilter, PersonFilterError
+from . import PROJECT_ROOT
+from .ai_analyzer import AnalyzerError, DetectionScores, FrameAnalyzer, create_analyzer
+from .alarm_client import AlarmClient, AlarmError
+from .azure_blob import AzureBlobUploader, AzureUploadError
+from .person_filter import PersonFilter, PersonFilterError
 
 
 POSITIVE_THRESHOLD = 0.5
@@ -40,7 +42,7 @@ def redact(text: str, secrets: tuple[str, ...]) -> str:
 
 
 def load_dotenv() -> None:
-    dotenv_path = Path(__file__).with_name(".env")
+    dotenv_path = PROJECT_ROOT / ".env"
     if not dotenv_path.exists():
         return
 
@@ -215,6 +217,7 @@ def handle_detections(
     uploader: AzureBlobUploader,
     cooldown: float = 0.0,
     last_upload_at: Optional[dict[str, float]] = None,
+    alarm_client: Optional[AlarmClient] = None,
 ) -> None:
     if scores.drinking is not None:
         print(f"Drinking score: {scores.drinking:.3f}", flush=True)
@@ -247,14 +250,16 @@ def handle_detections(
         if not categories:
             return
 
+    event_time = datetime.now(timezone.utc)
     try:
         image_path = save_image(image, capture_dir)
     except OSError as error:
         print(f"Could not save positive frame: {error}", file=sys.stderr, flush=True)
         return
     try:
-        uploader.upload_then_delete(image_path, categories)
+        uploaded_urls = uploader.upload_then_delete(image_path, categories)
     except AzureUploadError as error:
+        uploaded_urls = error.uploaded_urls
         print(
             f"Azure upload or cleanup failed; local image kept at "
             f"{image_path}: {error}",
@@ -267,10 +272,17 @@ def handle_detections(
             f"{', '.join(categories)} and deleted the local copy.",
             flush=True,
         )
+        for category, blob_url in uploaded_urls.items():
+            print(f"Azure blob URL ({category}): {blob_url}", flush=True)
         if last_upload_at is not None:
             uploaded_at = time.monotonic()
             for category in categories:
                 last_upload_at[category] = uploaded_at
+    if uploaded_urls and alarm_client is not None:
+        try:
+            alarm_client.send(uploaded_urls, event_time)
+        except AlarmError as error:
+            print(f"Alarm notification failed: {error}", file=sys.stderr, flush=True)
 
 
 def run() -> int:
@@ -306,7 +318,7 @@ def run() -> int:
         os.environ.get("CAPTURE_DIR", "captures").strip() or "captures"
     ).expanduser()
     if not capture_dir.is_absolute():
-        capture_dir = Path(__file__).parent / capture_dir
+        capture_dir = PROJECT_ROOT / capture_dir
 
     if not camera_url or camera_url.startswith("rtsp://REPLACE_"):
         print("Set CAMERA_RTSP_URL in .env to the camera's RTSP URL.", file=sys.stderr)
@@ -330,7 +342,11 @@ def run() -> int:
     except AzureUploadError as error:
         print(f"Could not configure Azure Blob uploader: {error}", file=sys.stderr)
         return 2
-
+    try:
+        alarm_client = AlarmClient()
+    except AlarmError as error:
+        print(f"Could not configure alarm client: {error}", file=sys.stderr)
+        return 2
     try:
         person_filter = PersonFilter()
     except PersonFilterError as error:
@@ -465,6 +481,7 @@ def run() -> int:
                     azure_uploader,
                     upload_cooldown,
                     upload_state,
+                    alarm_client,
                 )
 
         if stop_event.is_set() and process.poll() is None:

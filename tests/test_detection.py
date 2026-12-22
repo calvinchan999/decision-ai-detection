@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from io import BytesIO, StringIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -10,11 +11,11 @@ from urllib.error import HTTPError
 
 from PIL import Image
 
-import ai_analyzer
-import azure_blob
-import cloudflare_clef
-import openrouter_decision
-import stream_camera
+from camera_watcher import ai_analyzer, alarm_client, azure_blob, stream_camera
+from camera_watcher.providers import cloudflare_clef, openrouter_decision
+
+
+ALARM_URL = "https://rv-arcs-fms.azurewebsites.net/api/iot/v1/alarm"
 
 
 class Response:
@@ -206,6 +207,7 @@ class DetectionTests(unittest.TestCase):
                 scores = ai_analyzer.DetectionScores(0.7, 0.8, 0.1)
                 with patch.dict(os.environ, {
                          "CAMERA_RTSP_URL": "rtsp://example",
+                         "CAPTURE_DIR": "captures",
                          "AI_IMAGE_MAX_WIDTH": "640",
                          "AI_IMAGE_MAX_HEIGHT": "360",
                      }), \
@@ -214,6 +216,7 @@ class DetectionTests(unittest.TestCase):
                      patch.object(stream_camera, "create_analyzer", return_value=analyzer), \
                      patch.object(stream_camera, "PersonFilter", return_value=person_filter), \
                      patch.object(stream_camera, "AzureBlobUploader", return_value=uploader), \
+                     patch.object(stream_camera, "AlarmClient"), \
                      patch.object(stream_camera.signal, "signal"), \
                      patch.object(stream_camera.subprocess, "Popen", return_value=process), \
                      patch.object(stream_camera.queue, "Queue", return_value=frames), \
@@ -226,6 +229,9 @@ class DetectionTests(unittest.TestCase):
                 if detection is True:
                     analyze.assert_called_once_with(analyzer, b"jpeg", True, (640, 360))
                     handle.assert_called_once()
+                    self.assertEqual(
+                        handle.call_args.args[2], Path(__file__).resolve().parents[1] / "captures"
+                    )
                 else:
                     analyze.assert_not_called()
                     handle.assert_not_called()
@@ -326,6 +332,149 @@ class DetectionTests(unittest.TestCase):
                     uploader.upload_then_delete(image, ["drinking", "faucet", "microwave"])
                 self.assertEqual(send.call_count, 3)
             self.assertEqual(image.read_bytes(), b"jpeg")
+
+    def test_alarm_message_format(self):
+        url = "https://example.blob.core.windows.net/container/drinking/frame.jpg"
+        self.assertEqual(alarm_client.ALARM_EVENT_TYPE, "CCTV")
+        self.assertEqual(
+            alarm_client.build_alarm_content("12F_PANTRY", "drinking", url),
+            f" Person likely drinking a drink. Image: {url}",
+        )
+
+    def test_alarm_after_all_uploads_with_unsigned_urls(self):
+        settings = {
+            "AZURE_BLOB_CONTAINER_URL": "https://example.blob.core.windows.net/container",
+            "AZURE_BLOB_SAS_TOKEN": "sp=cw&sig=fake",
+            "ALARM_API_KEY": "test-key",
+            "ALARM_IOT_CODE": "12F_PANTRY",
+            "ALARM_URL": ALARM_URL,
+        }
+        with patch.dict(os.environ, settings, clear=True), tempfile.TemporaryDirectory() as directory:
+            uploader = azure_blob.AzureBlobUploader()
+            client = alarm_client.AlarmClient()
+            requests = []
+
+            def upload(request, timeout):
+                requests.append(("upload", request))
+                return Response()
+
+            def alarm(request, timeout):
+                requests.append(("alarm", request))
+                return Response()
+
+            with patch.object(azure_blob, "urlopen", side_effect=upload), \
+                 patch.object(alarm_client, "urlopen", side_effect=alarm):
+                stream_camera.handle_detections(
+                    b"jpeg", ai_analyzer.DetectionScores(0.7, 0.8, 0.1),
+                    Path(directory), uploader, alarm_client=client,
+                )
+            self.assertEqual(
+                [kind for kind, _ in requests],
+                ["upload", "upload", "alarm", "alarm"],
+            )
+            urls = [entry[1].full_url.split("?")[0] for entry in requests[:2]]
+            alarm_payloads = [
+                json.loads(entry[1].data) for entry in requests if entry[0] == "alarm"
+            ]
+            self.assertEqual(len(alarm_payloads), 2)
+            for request, category, blob_url in zip(
+                (entry[1] for entry in requests if entry[0] == "alarm"),
+                ("drinking", "faucet"),
+                urls,
+            ):
+                self.assertEqual(request.full_url, ALARM_URL)
+                self.assertEqual(request.get_method(), "POST")
+                self.assertEqual(request.get_header("X-api-key"), "test-key")
+                self.assertEqual(request.get_header("Content-type"), "application/json")
+            event_datetime = alarm_payloads[0]["eventDateTime"]
+            self.assertTrue(event_datetime.endswith("Z"))
+            datetime.strptime(event_datetime, "%Y-%m-%dT%H:%M:%S.%fZ")
+            self.assertEqual(alarm_payloads[0]["iotCode"], "12F_PANTRY")
+            self.assertEqual(alarm_payloads[0]["eventType"], "CCTV")
+            self.assertEqual(
+                alarm_payloads[0]["content"],
+                alarm_client.build_alarm_content("12F_PANTRY", "drinking", urls[0]),
+            )
+            self.assertEqual(
+                alarm_payloads[1]["content"],
+                alarm_client.build_alarm_content("12F_PANTRY", "faucet", urls[1]),
+            )
+            self.assertEqual(
+                alarm_payloads[0]["eventDateTime"],
+                alarm_payloads[1]["eventDateTime"],
+            )
+            for payload in alarm_payloads:
+                self.assertNotIn("sig=", payload["content"])
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_alarm_not_sent_for_partial_upload_and_failure_is_logged(self):
+        settings = {
+            "AZURE_BLOB_CONTAINER_URL": "https://example.blob.core.windows.net/container",
+            "AZURE_BLOB_SAS_TOKEN": "sp=cw&sig=fake",
+            "ALARM_API_KEY": "test-key",
+            "ALARM_URL": ALARM_URL,
+        }
+        with patch.dict(os.environ, settings, clear=True), tempfile.TemporaryDirectory() as directory:
+            uploader = azure_blob.AzureBlobUploader()
+            client = alarm_client.AlarmClient()
+            failure = HTTPError("https://example.invalid", 403, "forbidden", {}, None)
+            with patch.object(azure_blob, "urlopen", side_effect=[Response(), failure]), \
+                 patch.object(alarm_client, "urlopen") as send, \
+                 patch("sys.stderr", new_callable=StringIO):
+                stream_camera.handle_detections(
+                    b"jpeg", ai_analyzer.DetectionScores(0.7, 0.8, 0.1),
+                    Path(directory), uploader, alarm_client=client,
+                )
+            send.assert_not_called()
+            self.assertEqual(len(list(Path(directory).iterdir())), 1)
+
+            with patch.object(azure_blob, "urlopen", return_value=Response()), \
+                 patch.object(alarm_client, "urlopen", side_effect=TimeoutError), \
+                 patch("sys.stderr", new_callable=StringIO) as stderr:
+                stream_camera.handle_detections(
+                    b"jpeg", ai_analyzer.DetectionScores(0.7, 0.1, 0.1),
+                    Path(directory), uploader, alarm_client=client,
+                )
+            self.assertIn("Alarm notification failed", stderr.getvalue())
+            self.assertEqual(len(list(Path(directory).iterdir())), 1)
+
+    def test_alarm_sent_if_upload_succeeds_but_cleanup_fails(self):
+        settings = {
+            "AZURE_BLOB_CONTAINER_URL": "https://example.blob.core.windows.net/container",
+            "AZURE_BLOB_SAS_TOKEN": "sp=cw&sig=fake",
+            "ALARM_API_KEY": "test-key",
+            "ALARM_URL": ALARM_URL,
+        }
+        with patch.dict(os.environ, settings, clear=True), tempfile.TemporaryDirectory() as directory:
+            uploader = azure_blob.AzureBlobUploader()
+            client = alarm_client.AlarmClient()
+            with patch.object(azure_blob, "urlopen", return_value=Response()), \
+                 patch.object(alarm_client, "urlopen", return_value=Response()) as send, \
+                 patch.object(Path, "unlink", side_effect=OSError("cleanup failed")), \
+                 patch("sys.stderr", new_callable=StringIO):
+                stream_camera.handle_detections(
+                    b"jpeg", ai_analyzer.DetectionScores(0.7, 0.1, 0.1),
+                    Path(directory), uploader, alarm_client=client,
+                )
+            send.assert_called_once()
+            self.assertEqual(len(list(Path(directory).iterdir())), 1)
+
+    def test_alarm_configuration_and_http_failure(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(alarm_client.AlarmError, "ALARM_URL"):
+                alarm_client.AlarmClient()
+        with patch.dict(os.environ, {"ALARM_URL": ALARM_URL}, clear=True):
+            with self.assertRaisesRegex(alarm_client.AlarmError, "ALARM_API_KEY"):
+                alarm_client.AlarmClient()
+        with patch.dict(os.environ, {"ALARM_URL": ALARM_URL, "ALARM_API_KEY": "test-key", "ALARM_IOT_CODE": ""}, clear=True):
+            with self.assertRaisesRegex(alarm_client.AlarmError, "ALARM_IOT_CODE"):
+                alarm_client.AlarmClient()
+        with patch.dict(os.environ, {"ALARM_URL": ALARM_URL, "ALARM_API_KEY": "test-key"}, clear=True):
+            client = alarm_client.AlarmClient()
+            error = HTTPError(ALARM_URL, 403, "forbidden", {}, None)
+            with patch.object(alarm_client, "urlopen", side_effect=error):
+                with self.assertRaisesRegex(alarm_client.AlarmError, "HTTP 403"):
+                    client.send({"drinking": "https://example.invalid/blob"}, datetime.now(timezone.utc))
 
     def test_strict_threshold_and_category_routing(self):
         class FakeUploader:
@@ -665,6 +814,7 @@ class DetectionTests(unittest.TestCase):
                      patch.object(stream_camera, "create_analyzer"), \
                      patch.object(stream_camera, "PersonFilter", return_value=person_filter), \
                      patch.object(stream_camera, "AzureBlobUploader"), \
+                     patch.object(stream_camera, "AlarmClient"), \
                      patch.object(stream_camera.signal, "signal"), \
                      patch.object(stream_camera.subprocess, "Popen", return_value=process), \
                      patch.object(stream_camera.queue, "Queue", return_value=frames), \
@@ -733,6 +883,7 @@ class DetectionTests(unittest.TestCase):
                      patch.object(stream_camera, "create_analyzer"), \
                      patch.object(stream_camera, "PersonFilter", return_value=person_filter), \
                      patch.object(stream_camera, "AzureBlobUploader"), \
+                     patch.object(stream_camera, "AlarmClient"), \
                      patch.object(stream_camera.signal, "signal"), \
                      patch.object(stream_camera.subprocess, "Popen", return_value=process), \
                      patch.object(stream_camera.queue, "Queue", return_value=frames), \
